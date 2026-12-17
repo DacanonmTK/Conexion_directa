@@ -1,6 +1,6 @@
 """
 exportador.py
-Escribe DataFrames a .xlsx con formato legible: encabezado resaltado,
+Escribe hojas a .xlsx con formato legible: encabezado resaltado,
 ancho de columna automático, encabezado congelado y formato de moneda en
 columnas "monto"/"valor".
 
@@ -17,15 +17,20 @@ worksheet completo en memoria — igual que write_only en openpyxl — a
 costa de la misma restricción: las celdas de una fila deben escribirse en
 orden de columna estrictamente creciente, sin poder volver atrás.
 
+Las hojas tabulares se reciben como (total_filas, bloques): un iterable de
+DataFrames que se escribe bloque a bloque, sin tener nunca la hoja completa
+en memoria (ver reglas.py). Un DataFrame suelto equivale a un solo bloque.
+
 Las columnas "fecha" YA NO reciben number_format: siguen siendo texto
 (lector.py nunca las convierte a un tipo fecha real), así que ese formato
 no tenía ningún efecto visual en Excel — solo costaba tiempo de escritura
 sin beneficio. Solo "monto"/"valor" reciben formato de moneda.
 
-Cualquier hoja tipo DataFrame que supere LIMITE_FILAS_HOJA filas se
-particiona automáticamente en varias hojas consecutivas antes de
-escribirse (ver _particionar_hoja_grande) — Excel tiene un límite real de
-1,048,576 filas por hoja; sin esto, un resultado de negocio de más de un
+Cualquier hoja tabular que supere LIMITE_FILAS_HOJA filas se particiona
+automáticamente en varias hojas consecutivas mientras se escribe (ver
+_nombres_particiones; total_filas se conoce antes de escribir, así que el
+nombre "(1)", "(2)"... se decide de antemano) — Excel tiene un límite real
+de 1,048,576 filas por hoja; sin esto, un resultado de negocio de más de un
 millón de filas no cabría en una sola hoja y el .xlsx quedaría corrupto o
 Excel se saturaría al abrirlo.
 
@@ -36,11 +41,13 @@ columnas).
 """
 
 import math
+from itertools import chain
 from pathlib import Path
 
 import pandas as pd
 import xlsxwriter
 
+from config import LAYOUT
 from utils import logger, manejar_errores
 
 FORMATO_MONEDA = "#,##0.00"
@@ -48,7 +55,7 @@ LIMITE_FILAS_HOJA = 1_000_000
 _FILAS_MUESTRA_ANCHO = 2000  # suficiente para estimar el ancho de columna sin recorrer hojas de millones de filas
 
 
-def _clasificar_columnas(df: pd.DataFrame) -> dict:
+def _clasificar_columnas(columnas: list) -> dict:
     """
     Determina, por nombre de columna, qué columnas necesitan formato de
     moneda (nombre contiene "monto"/"valor"). Las columnas "fecha" no
@@ -57,83 +64,68 @@ def _clasificar_columnas(df: pd.DataFrame) -> dict:
     escritura sin beneficio.
     """
     formatos = {}
-    for col_name in df.columns:
+    for col_name in columnas:
         nombre = str(col_name).lower()
         if "monto" in nombre or "valor" in nombre:
             formatos[col_name] = FORMATO_MONEDA
     return formatos
 
 
-def _anchos_columnas(df: pd.DataFrame) -> list:
+def _anchos_columnas(columnas: list, muestra: pd.DataFrame = None) -> list:
     # Ancho estimado con una MUESTRA de las primeras filas, no con el
     # DataFrame completo: con hojas de cientos de miles o millones de
     # filas (ej. archivos consolidados de 3-4 planos de ~1M filas cada
     # uno), recorrer las 55 columnas completas solo para un ancho visual
     # aproximado es un costo real. El ancho es cosmético, no afecta datos.
-    muestra = df.head(_FILAS_MUESTRA_ANCHO)
+    # muestra=None (hoja sin filas): el ancho sale solo del encabezado.
+    muestra = muestra.head(_FILAS_MUESTRA_ANCHO) if muestra is not None else None
     anchos = []
-    for col_name in df.columns:
+    for col_name in columnas:
         # fillna("") antes de astype(str): en pandas 3.x, astype(str) sobre
         # NaN en una columna float (ej. MONTO-1 cuando pd.to_numeric(errors=
         # "coerce") no pudo convertir el valor) NO produce la cadena "nan"
         # como en pandas < 3 — deja el NaN como float, y map(len) revienta
         # con "object of type 'float' has no len()".
-        largo_max = muestra[col_name].fillna("").astype(str).map(len).max() if len(muestra) else 0
+        largo_max = muestra[col_name].fillna("").astype(str).map(len).max() if muestra is not None and len(muestra) else 0
         largo_max = max(largo_max, len(str(col_name)))
         anchos.append(min(largo_max + 3, 40))
     return anchos
 
 
-def _particionar_hoja_grande(nombre_hoja: str, df: pd.DataFrame) -> dict:
+def _nombres_particiones(nombre_hoja: str, total_filas: int) -> list:
     """
-    Si df supera LIMITE_FILAS_HOJA filas, lo divide en tantas hojas
-    consecutivas de hasta LIMITE_FILAS_HOJA filas cada una como haga
-    falta (num_partes = ceil(filas / LIMITE_FILAS_HOJA)), sin reordenar
-    filas — solo bloques secuenciales — para que Excel (límite real:
-    1,048,576 filas por hoja, encabezado incluido) pueda abrir y reflejar
-    la salida completa sin saturarse. Las partes se nombran
-    "{nombre_hoja} (1)", "{nombre_hoja} (2)", etc., recortadas a 31
-    caracteres (límite de Excel para nombres de hoja) como resguardo,
-    aunque con los nombres de hoja actuales del proyecto nunca se acerca
-    a ese límite. Si df no supera LIMITE_FILAS_HOJA, se devuelve sin
-    cambios bajo su nombre original.
+    Si total_filas supera LIMITE_FILAS_HOJA, devuelve los nombres de las
+    num_partes = ceil(filas / LIMITE_FILAS_HOJA) hojas consecutivas en que se
+    dividirá la hoja, sin reordenar filas — solo bloques secuenciales — para
+    que Excel (límite real: 1,048,576 filas por hoja, encabezado incluido)
+    pueda abrir y reflejar la salida completa sin saturarse. Las partes se
+    nombran "{nombre_hoja} (1)", "{nombre_hoja} (2)", etc., recortadas a 31
+    caracteres (límite de Excel para nombres de hoja) como resguardo, aunque
+    con los nombres de hoja actuales del proyecto nunca se acerca a ese
+    límite. Si no supera el límite, devuelve [nombre_hoja] sin cambios.
     """
-    if len(df) <= LIMITE_FILAS_HOJA:
-        return {nombre_hoja: df}
+    if total_filas <= LIMITE_FILAS_HOJA:
+        return [nombre_hoja]
 
-    num_partes = math.ceil(len(df) / LIMITE_FILAS_HOJA)
-    partes = {}
-    for i in range(num_partes):
-        inicio = i * LIMITE_FILAS_HOJA
-        fin = inicio + LIMITE_FILAS_HOJA
-        nombre_parte = f"{nombre_hoja} ({i + 1})"[:31]
-        partes[nombre_parte] = df.iloc[inicio:fin]
+    num_partes = math.ceil(total_filas / LIMITE_FILAS_HOJA)
+    nombres = [f"{nombre_hoja} ({i + 1})"[:31] for i in range(num_partes)]
 
-    nombres_partes = ", ".join(f"'{n}'" for n in partes)
     mensaje = (
         f"   [i]  '{nombre_hoja}' superó {LIMITE_FILAS_HOJA:,} filas "
-        f"({len(df):,}) — dividida en {num_partes} hojas: {nombres_partes}."
+        f"({total_filas:,}) — dividida en {num_partes} hojas: {', '.join(f'{n!r}' for n in nombres)}."
     )
     print(mensaje)
-    logger.info(f"Hoja particionada: '{nombre_hoja}' ({len(df)} filas) -> {num_partes} partes")
+    logger.info(f"Hoja particionada: '{nombre_hoja}' ({total_filas} filas) -> {num_partes} partes")
 
-    return partes
+    return nombres
 
 
-def _escribir_hoja_dataframe(wb, nombre_hoja: str, df: pd.DataFrame, fmt_header, fmt_moneda):
-    ws = wb.add_worksheet(nombre_hoja)
+def _escribir_filas(ws, fila_inicial: int, df: pd.DataFrame, indices_formato: list, fmt_moneda):
+    # NaN (ej. MONTO-1 no numérico tras pd.to_numeric(errors="coerce"))
+    # se pasa como None para que quede como celda vacía.
+    valores = df.astype(object).where(df.notna(), None).values.tolist()
+    ncols = df.shape[1]
 
-    formatos = _clasificar_columnas(df)
-    anchos = _anchos_columnas(df)
-
-    for col_idx, ancho in enumerate(anchos):
-        ws.set_column(col_idx, col_idx, ancho)
-    ws.freeze_panes(1, 0)
-
-    columnas = list(df.columns)
-    ws.write_row(0, 0, columnas, fmt_header)
-
-    formato_por_columna = [formatos.get(col) for col in columnas]
     # Posiciones que sí necesitan formato de moneda — normalmente 1-2 de
     # 55 (MONTO-1, a veces MONTO-2). En modo constant_memory las celdas de
     # una fila se escriben en orden de columna estrictamente creciente,
@@ -142,19 +134,12 @@ def _escribir_hoja_dataframe(wb, nombre_hoja: str, df: pd.DataFrame, fmt_header,
     # columnas por fila — la diferencia real con hojas de varios millones
     # de filas (ej. consolidados de 3-4 archivos planos de ~1M filas cada
     # uno).
-    indices_formato = [i for i, formato in enumerate(formato_por_columna) if formato]
-
-    # NaN (ej. MONTO-1 no numérico tras pd.to_numeric(errors="coerce"))
-    # se pasa como None para que quede como celda vacía.
-    valores = df.astype(object).where(df.notna(), None).values.tolist()
-    ncols = len(columnas)
-
     if not indices_formato:
-        for fila_idx, fila in enumerate(valores, start=1):
+        for fila_idx, fila in enumerate(valores, start=fila_inicial):
             ws.write_row(fila_idx, 0, fila)
         return
 
-    for fila_idx, fila in enumerate(valores, start=1):
+    for fila_idx, fila in enumerate(valores, start=fila_inicial):
         col = 0
         for idx in indices_formato:
             if idx > col:
@@ -163,6 +148,41 @@ def _escribir_hoja_dataframe(wb, nombre_hoja: str, df: pd.DataFrame, fmt_header,
             col = idx + 1
         if col < ncols:
             ws.write_row(fila_idx, col, fila[col:])
+
+
+def _escribir_hoja_tabular(wb, nombre_hoja: str, total_filas: int, bloques, fmt_header, fmt_moneda):
+    """
+    Escribe una hoja tabular a partir de `bloques` (iterable de DataFrames
+    con las mismas columnas), partiéndola en hojas de hasta
+    LIMITE_FILAS_HOJA filas. Sin bloques (hoja vacía) escribe solo el
+    encabezado con los campos de LAYOUT.
+    """
+    bloques = iter(bloques)
+    primero = next(bloques, None)
+    columnas = list(primero.columns) if primero is not None else [campo["nombre"] for campo in LAYOUT]
+    anchos = _anchos_columnas(columnas, primero)
+    formatos = _clasificar_columnas(columnas)
+    indices_formato = [i for i, col in enumerate(columnas) if col in formatos]
+    nombres = iter(_nombres_particiones(nombre_hoja, total_filas))
+
+    def abrir_hoja():
+        ws = wb.add_worksheet(next(nombres))
+        for col_idx, ancho in enumerate(anchos):
+            ws.set_column(col_idx, col_idx, ancho)
+        ws.freeze_panes(1, 0)
+        ws.write_row(0, 0, columnas, fmt_header)
+        return ws
+
+    ws, filas_hoja = abrir_hoja(), 0
+    for bloque in chain([primero] if primero is not None else [], bloques):
+        # Un bloque puede cruzar el límite de la hoja: se parte donde haga falta.
+        while len(bloque):
+            if filas_hoja == LIMITE_FILAS_HOJA:
+                ws, filas_hoja = abrir_hoja(), 0
+            parte = bloque.iloc[:LIMITE_FILAS_HOJA - filas_hoja]
+            _escribir_filas(ws, filas_hoja + 1, parte, indices_formato, fmt_moneda)
+            filas_hoja += len(parte)
+            bloque = bloque.iloc[len(parte):]
 
 
 def _escribir_hoja_libre(wb, nombre_hoja: str, celdas: list, fmt_negrita):
@@ -218,20 +238,32 @@ def _col_letra_a_indice(letra: str) -> int:
     return indice - 1
 
 
+
+def _normalizar_tabular(contenido):
+    """(total_filas, bloques) si la hoja es tabular; None si es de posición libre."""
+    if isinstance(contenido, pd.DataFrame):
+        return len(contenido), [contenido]
+    if isinstance(contenido, tuple):
+        return contenido
+    return None
+
+
 @manejar_errores
 def guardar_con_formato(path: Path, hojas: dict) -> bool:
     """
-    hojas: {"NombreHoja": dataframe_o_lista_de_celdas, ...}
-    Cada hoja puede ser un DataFrame (tabla con encabezado, formato
-    automático de moneda) o una lista de celdas de posición libre
+    hojas: {"NombreHoja": contenido, ...}
+    Cada contenido puede ser (total_filas, bloques) — tabla con encabezado
+    y formato automático de moneda escrita bloque a bloque —, un DataFrame
+    (equivale a un solo bloque) o una lista de celdas de posición libre
     (ver _escribir_hoja_libre), para layouts fijos que no son tabulares.
-    Si algún DataFrame viene vacío (0 filas), igual se escribe la hoja
+    Los bloques son generadores de un solo uso: se consumen al escribir.
+    Si alguna hoja tabular viene vacía (0 filas), igual se escribe la hoja
     con encabezados en lugar de fallar, pero se avisa explícitamente
     en consola y en el log — así el usuario no pasa por alto que un
-    filtro no encontró resultados. Si algún DataFrame supera
-    LIMITE_FILAS_HOJA filas, se particiona automáticamente en varias
-    hojas antes de escribir (ver _particionar_hoja_grande) — así ninguna
-    hoja de salida excede el límite real de Excel (1,048,576 filas).
+    filtro no encontró resultados. Si alguna supera LIMITE_FILAS_HOJA filas,
+    se particiona automáticamente en varias hojas (ver _nombres_particiones)
+    — así ninguna hoja de salida excede el límite real de Excel
+    (1,048,576 filas).
 
     Devuelve True si el archivo se generó correctamente. Si algo falla
     (ej. el archivo está abierto en Excel), @manejar_errores captura el
@@ -239,21 +271,6 @@ def guardar_con_formato(path: Path, hojas: dict) -> bool:
     resultado antes de asumir éxito, para no mostrar un mensaje de
     "generado" después de un fallo real.
     """
-    hojas_vacias = [
-        nombre for nombre, contenido in hojas.items()
-        if isinstance(contenido, pd.DataFrame) and len(contenido) == 0
-    ]
-
-    # Particionar antes de escribir: una hoja particionada nunca está
-    # vacía (supera LIMITE_FILAS_HOJA filas), así que no hay conflicto
-    # con hojas_vacias, calculada arriba sobre los nombres originales.
-    hojas_expandidas = {}
-    for nombre_hoja, contenido in hojas.items():
-        if isinstance(contenido, pd.DataFrame):
-            hojas_expandidas.update(_particionar_hoja_grande(nombre_hoja, contenido))
-        else:
-            hojas_expandidas[nombre_hoja] = contenido
-
     wb = xlsxwriter.Workbook(str(path), {"constant_memory": True})
     wb.use_zip64()  # el .xlsx comprimido puede superar 4GB a esta escala (varios millones de filas x 55 columnas)
 
@@ -266,11 +283,16 @@ def guardar_con_formato(path: Path, hojas: dict) -> bool:
     fmt_moneda = wb.add_format({"num_format": FORMATO_MONEDA})
     fmt_negrita = wb.add_format({"bold": True})
 
-    for nombre_hoja, contenido in hojas_expandidas.items():
-        if isinstance(contenido, pd.DataFrame):
-            _escribir_hoja_dataframe(wb, nombre_hoja, contenido, fmt_header, fmt_moneda)
-        else:
+    hojas_vacias = []
+    for nombre_hoja, contenido in hojas.items():
+        tabular = _normalizar_tabular(contenido)
+        if tabular is None:
             _escribir_hoja_libre(wb, nombre_hoja, contenido, fmt_negrita)
+            continue
+        total_filas, bloques = tabular
+        if total_filas == 0:
+            hojas_vacias.append(nombre_hoja)
+        _escribir_hoja_tabular(wb, nombre_hoja, total_filas, bloques, fmt_header, fmt_moneda)
     wb.close()
 
     print(f"[OK] Generado: {path}")

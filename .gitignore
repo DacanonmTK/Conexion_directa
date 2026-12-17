@@ -8,3 +8,5 @@ __pycache__/
 salidas/
 logs/
 datos_sinteticos/
+dist/
+libs/

@@ -90,6 +90,12 @@ CARPETA_LOGS.mkdir(exist_ok=True)
 
 ENCODING = "utf-8"
 
+# Líneas del archivo plano que se parsean a la vez. Cada línea parseada a
+# 55 columnas de str ocupa ~3.3 KB en RAM (vs. 552 bytes en el archivo), así
+# que 100k líneas ≈ 330 MB: memoria constante sin importar cuántos archivos
+# o filas se procesen.
+BLOQUE_LINEAS = 100_000
+
 
 
 # Nombres de archivos de salida

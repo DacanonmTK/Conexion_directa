@@ -1,207 +1,252 @@
 """
 reglas.py
-Reglas de negocio del proceso.
+Reglas de negocio del proceso, aplicadas por bloques (streaming).
 
-Archivo 1 y Archivo 2: se construyen con filtros explícitos sobre el
-DataFrame base (df completo, sin filtrar).
+Los archivos planos de producción (~1.3M líneas cada uno, hasta 3-4 por
+corrida) no caben en RAM como un solo DataFrame, así que ninguna función
+de este módulo ve el universo completo: reciben un iterable de
+`(dia, df)` — un bloque de líneas ya parseado y el día de su archivo de
+origen (extraído del nombre por validador.extraer_dia) — y lo recorren una
+sola vez. Todas las reglas son por fila, así que el resultado es idéntico
+al de procesar todo junto.
+
+Archivo 1 y Archivo 2: filtros explícitos sobre cada bloque. Los bloques
+que sobreviven se vuelcan a archivos temporales en disco (carpeta_tmp) y se
+devuelven como `{"NombreHoja": (total_filas, generador_de_bloques)}`,
+que exportador.guardar_con_formato consume bloque a bloque.
 
 Archivo 3: calcula el VALOR CINTA (nacional e internacional) mediante una
-fórmula de negocio fija sobre el DataFrame base completo — replica las
-fórmulas reales de la hoja "TABLA" de ESTRUC CINTA POS DEPOS FINAL V3.xlsx
-(celdas F67 y F81). NO depende de los archivos 1 o 2.
+fórmula de negocio fija — replica las fórmulas reales de la hoja "TABLA" de
+ESTRUC CINTA POS DEPOS FINAL V3.xlsx (celdas F67 y F81). Es una combinación
+lineal de sumas, así que se acumulan las sumas por día y por bloque (memoria
+constante) y la fórmula se aplica al final. NO depende de los archivos 1 o 2.
+Devuelve DataFrames pequeños y una lista de celdas de posición libre (ver
+_escribir_hoja_libre en exportador.py) porque replica un layout fijo.
 
-Cada función recibe el df base y devuelve un diccionario
-{"NombreHoja": dataframe_resultado}, listo para exportar. El valor de
-cada hoja normalmente es un DataFrame; Archivo 3 usa en cambio una lista
-de celdas de posición libre (ver _escribir_hoja_libre en exportador.py)
-porque replica un layout fijo, no una tabla.
-Así cada archivo de salida puede tener 1 o varias hojas sin tocar
-el resto del programa.
-
-Selección múltiple de archivos (consolidado de fin de semana): el df
-base puede traer una columna "__dia" (agregada en main.py, un valor por
-archivo de origen). Las hojas "TIPO 01" (Archivo 1), "RECH EP"
-(Archivo 2) y "Detalle Dinamicas" (Archivo 3) se generan una vez por
-cada día presente en esa columna (ej. "TIPO 01 13", "TIPO 01 14"); las
-demás hojas ("TIPO 50", "TIPO 12-15", "Hoja1" de VALOR CINTA) se
-mantienen combinadas con todos los días juntos. Si "__dia" no está
-presente (df sin etiquetar), se genera una sola hoja sin sufijo.
+Las hojas "TIPO 01" (Archivo 1), "RECH EP" (Archivo 2) y "Detalle Dinamicas"
+(Archivo 3) se generan una vez por cada día presente (ej. "TIPO 01 13",
+"TIPO 01 14"), siempre con sufijo aunque haya un solo archivo; las demás
+hojas ("TIPO 50", "TIPO 12-15", "Hoja1" de VALOR CINTA) combinan todos los
+días. El día nunca es una columna de salida.
 """
 
 import pandas as pd
 
+from lector import leer_volcado, volcar_bloque
 from utils import manejar_errores
 
+# Únicos campos que lee el Archivo 3 (ver _sumas_valor_cinta).
+CAMPOS_VALOR_CINTA = [
+    "TIPO-REGISTRO", "FIID SPONSOR", "TIPO DE MENSAJE", "COD-TIPO-TRANS",
+    " CODIGO-RESP", "MONTO-1", "INDICADOR INTER/NACIONAL",
+]
 
-def _segregar_por_dia(df_base: pd.DataFrame, hoja_filtrada: pd.DataFrame, nombre_base: str) -> dict:
-    """
-    Segrega una hoja ya filtrada en una hoja por día ("NombreBase DD"),
-    usando los días presentes en df_base (no solo los que sobrevivieron
-    el filtro), para que un día sin resultados igual genere su hoja
-    vacía con la advertencia ya existente de exportador.py. Si df_base
-    no tiene columna "__dia" (sin selección múltiple/etiquetado),
-    devuelve una sola hoja sin sufijo, con el comportamiento de siempre.
-    """
-    if "__dia" not in df_base.columns:
-        return {nombre_base: hoja_filtrada}
 
-    dias = sorted(df_base["__dia"].dropna().unique())
-    return {
-        f"{nombre_base} {dia}": hoja_filtrada[hoja_filtrada["__dia"] == dia].drop(columns="__dia", errors="ignore")
-        for dia in dias
-    }
+def _monto_a_pesos(df: pd.DataFrame) -> None:
+    # MONTO-1 viene como texto de ancho fijo (13 dígitos) con 2 decimales
+    # implícitos en los últimos 2 dígitos, ej. "0000001464000" -> 14640.00.
+    df["MONTO-1"] = pd.to_numeric(df["MONTO-1"], errors="coerce") / 100
+
+
+# ─────────────────────────────────────────────────────────────
+# Filtrado por bloques con volcado a disco (Archivos 1 y 2)
+# ─────────────────────────────────────────────────────────────
+def _volcar(volcados: dict, carpeta_tmp, clave: tuple, df: pd.DataFrame) -> None:
+    """Agrega df al archivo temporal de `clave` y suma sus filas al total."""
+    if df.empty:
+        return
+    if clave not in volcados:
+        volcados[clave] = [carpeta_tmp / f"volcado_{len(volcados)}.pkl", 0]
+    volcar_bloque(volcados[clave][0], df)
+    volcados[clave][1] += len(df)
+
+
+def _hoja(volcados: dict, claves: list) -> tuple:
+    """(total_filas, generador de bloques) con los volcados de `claves`, en orden."""
+    claves = [c for c in claves if c in volcados]
+
+    def bloques():
+        for clave in claves:
+            yield from leer_volcado(volcados[clave][0])
+
+    return sum(volcados[c][1] for c in claves), bloques()
+
+
+def _generar_filtrado(bloques, carpeta_tmp, filtrar, nombre_combinada, nombre_por_dia, columna_orden=None) -> dict:
+    """
+    filtrar(df) -> (filas de la hoja combinada, filas de la hoja por día).
+    columna_orden: si se indica, la hoja de cada día sale ordenada (estable)
+    por esa columna. En vez de ordenar el día completo en memoria, cada
+    bloque se reparte en un volcado por (día, valor) y al exportar se leen
+    los volcados del día en orden de valor: equivale a un sort estable.
+    Todo día visto genera su hoja aunque quede vacía (exportador.py avisa).
+    """
+    volcados, dias = {}, set()
+    for dia, df in bloques:
+        dias.add(dia)
+        combinada, por_dia = filtrar(df)
+        _volcar(volcados, carpeta_tmp, (None, ""), combinada)
+        grupos = por_dia.groupby(columna_orden, sort=True) if columna_orden else [("", por_dia)]
+        for valor, grupo in grupos:
+            _volcar(volcados, carpeta_tmp, (dia, valor), grupo)
+
+    if not dias:
+        raise ValueError("Los archivos seleccionados no tienen líneas para procesar.")
+
+    hojas = {nombre_combinada: _hoja(volcados, [(None, "")])}
+    for dia in sorted(dias):
+        hojas[f"{nombre_por_dia} {dia}"] = _hoja(volcados, sorted(k for k in volcados if k[0] == dia))
+    return hojas
 
 
 # ─────────────────────────────────────────────────────────────
 # ARCHIVO 1 — filtros de negocio (2 hojas)
 # ─────────────────────────────────────────────────────────────
-@manejar_errores
-def generar_archivo_1(df: pd.DataFrame) -> dict:
-    df = df.copy()
-    if "MONTO-1" in df.columns:
-        # MONTO-1 viene como texto de ancho fijo (13 dígitos) con 2 decimales
-        # implícitos en los últimos 2 dígitos, ej. "0000001464000" -> 14640.00.
-        df["MONTO-1"] = pd.to_numeric(df["MONTO-1"], errors="coerce") / 100
+def _filtrar_archivo_1(df: pd.DataFrame) -> tuple:
+    _monto_a_pesos(df)
 
-    #
-    #condiciones para la hoja 1
-    cond_red = df.get("RED-LOGICA", pd.Series(dtype=str)).isin(["VISN", "VISA"])
-    cond_tipo_50 = df.get("TIPO-REGISTRO", pd.Series(dtype=str)).eq("50")
-    
+    #condiciones para la hoja 1 ("TIPO 50"): registros 50, más los 51 que
+    #autoriza y patrocina el banco (FIID-AUTORIZA y FIID SPONSOR = 0013)
+    cond_red = df["RED-LOGICA"].isin(["VISN", "VISA"])
+    cond_tipo_51 = (
+        df["TIPO-REGISTRO"].eq("51") & df["FIID-AUTORIZA"].eq("0013") & df["FIID SPONSOR"].eq("0013")
+    )
+    cond_tipo_50 = df["TIPO-REGISTRO"].eq("50") | cond_tipo_51
+
     #condiciones para la hoja 2
-    cond_tipo_01 = df.get("TIPO-REGISTRO", pd.Series(dtype=str)).eq("01")
-    cond_FIID_SPONSOR = df.get("FIID SPONSOR", pd.Series(dtype=str)).eq("0013")
-    cond_TIPO_DE_MENSAJE = df.get("TIPO DE MENSAJE", pd.Series(dtype=str)).isin(["0210", "0420"])
-    
-    cond_COD_TIPO_TRANS = df.get("COD-TIPO-TRANS", pd.Series(dtype=str)).isin(["10", "14", "15"])
-    cond_CODIGO_RESP = df.get(" CODIGO-RESP", pd.Series(dtype=str)).between("000", "009")
+    cond_tipo_01 = df["TIPO-REGISTRO"].eq("01")
+    cond_FIID_SPONSOR = df["FIID SPONSOR"].eq("0013")
+    cond_TIPO_DE_MENSAJE = df["TIPO DE MENSAJE"].isin(["0210", "0420"])
+
+    cond_COD_TIPO_TRANS = df["COD-TIPO-TRANS"].isin(["10", "14", "15"])
+    cond_CODIGO_RESP = df[" CODIGO-RESP"].between("000", "009")
 
     hoja1 = df[
         cond_red
         & cond_tipo_50
-    ].drop(columns="__dia", errors="ignore")
+    ]
 
     hoja2 = df[
         cond_red
         & cond_tipo_01 & cond_FIID_SPONSOR & cond_TIPO_DE_MENSAJE & cond_COD_TIPO_TRANS & cond_CODIGO_RESP
-    ]
+    ].copy()
 
     # MONTO-1 queda en negativo para mensajes de reverso (TIPO DE MENSAJE
     # "0420") y para el código de transacción "14" — unión de condiciones
     # con -abs() para que una fila que cumpla ambas no se niegue dos veces.
-    hoja2 = hoja2.copy()
-    cond_negativo = (
-        hoja2.get("TIPO DE MENSAJE", pd.Series(dtype=str)).eq("0420")
-        | hoja2.get("COD-TIPO-TRANS", pd.Series(dtype=str)).eq("14")
-    )
+    cond_negativo = hoja2["TIPO DE MENSAJE"].eq("0420") | hoja2["COD-TIPO-TRANS"].eq("14")
     hoja2.loc[cond_negativo, "MONTO-1"] = -hoja2.loc[cond_negativo, "MONTO-1"].abs()
 
-    hoja2 = hoja2.sort_values("COD-TIPO-TRANS", kind="stable")
+    return hoja1, hoja2
 
-    hojas = {"TIPO 50": hoja1}
-    hojas.update(_segregar_por_dia(df, hoja2, "TIPO 01"))
-    return hojas
+
+@manejar_errores
+def generar_archivo_1(bloques, carpeta_tmp) -> dict:
+    return _generar_filtrado(
+        bloques, carpeta_tmp, _filtrar_archivo_1,
+        "TIPO 50", "TIPO 01", columna_orden="COD-TIPO-TRANS",
+    )
 
 
 # ─────────────────────────────────────────────────────────────
 # ARCHIVO 2 — filtros de negocio (2 hojas)
 # ─────────────────────────────────────────────────────────────
-@manejar_errores
-def generar_archivo_2(df: pd.DataFrame) -> dict:
-    df = df.copy()
-    if "MONTO-1" in df.columns:
-        # MONTO-1 viene como texto de ancho fijo (13 dígitos) con 2 decimales
-        # implícitos en los últimos 2 dígitos, ej. "0000001464000" -> 14640.00.
-        df["MONTO-1"] = pd.to_numeric(df["MONTO-1"], errors="coerce") / 100
+def _filtrar_archivo_2(df: pd.DataFrame) -> tuple:
+    _monto_a_pesos(df)
 
     #condiciones para la hoja "TIPO 12-15"
-    cond_tipo_12_15 = df.get("TIPO-REGISTRO", pd.Series(dtype=str)).isin(["12", "15"])
+    cond_tipo_12_15 = df["TIPO-REGISTRO"].isin(["12", "15"])
 
     #condiciones para la hoja "RECH EP"
-    cond_tipo_01_20 = df.get("TIPO-REGISTRO", pd.Series(dtype=str)).isin(["01", "20"])
-    cond_FIID_SPONSOR = df.get("FIID SPONSOR", pd.Series(dtype=str)).eq("0013")
-    cond_TIPO_DE_MENSAJE = df.get("TIPO DE MENSAJE", pd.Series(dtype=str)).isin(["0210", "0420"])
-    cond_COD_TIPO_TRANS = df.get("COD-TIPO-TRANS", pd.Series(dtype=str)).isin(["10", "14", "15"])
-    cond_CODIGO_RESP = df.get(" CODIGO-RESP", pd.Series(dtype=str)).between("000", "009")
+    cond_tipo_01_20_21 = df["TIPO-REGISTRO"].isin(["01", "20", "21"])
+    cond_FIID_SPONSOR = df["FIID SPONSOR"].eq("0013")
+    cond_TIPO_DE_MENSAJE = df["TIPO DE MENSAJE"].isin(["0210", "0220", "0420"])
+    cond_COD_TIPO_TRANS = df["COD-TIPO-TRANS"].isin(["10", "12", "14", "15"])
+    cond_CODIGO_RESP = df[" CODIGO-RESP"].between("000", "009")
 
-    hoja1 = df[cond_tipo_12_15].drop(columns="__dia", errors="ignore")
+    hoja1 = df[cond_tipo_12_15]
 
     hoja2 = df[
-        cond_tipo_01_20
+        cond_tipo_01_20_21
         & cond_FIID_SPONSOR & cond_TIPO_DE_MENSAJE & cond_COD_TIPO_TRANS & cond_CODIGO_RESP
     ]
 
-    hojas = {"TIPO 12-15": hoja1}
-    hojas.update(_segregar_por_dia(df, hoja2, "RECH EP"))
-    return hojas
+    return hoja1, hoja2
 
 
-def _calcular_valor_cinta(df: pd.DataFrame) -> dict:
+@manejar_errores
+def generar_archivo_2(bloques, carpeta_tmp) -> dict:
+    return _generar_filtrado(bloques, carpeta_tmp, _filtrar_archivo_2, "TIPO 12-15", "RECH EP")
+
+
+# ─────────────────────────────────────────────────────────────
+# ARCHIVO 3 — VALOR CINTA (nacional e internacional)
+# ─────────────────────────────────────────────────────────────
+def _sumas_valor_cinta(df: pd.DataFrame) -> dict:
     """
-    Calcula los componentes del VALOR CINTA (nacional e internacional)
-    sobre el df recibido (puede ser el universo completo combinado o el
-    subconjunto de un solo día). Replica exactamente las fórmulas
-    GETPIVOTDATA de la hoja "TABLA" del libro de estructura (celdas F67
-    y F81), traducidas a máscaras booleanas sobre MONTO-1.
+    Sumas crudas (en centavos, sin /100: así la suma entre bloques es
+    exacta) de los términos del VALOR CINTA sobre un bloque. Replica
+    exactamente las fórmulas GETPIVOTDATA de la hoja "TABLA" del libro de
+    estructura (celdas F67 y F81), traducidas a máscaras booleanas sobre
+    MONTO-1. Las sumas de bloques/días distintos se pueden sumar entre sí;
+    _valor_cinta combina el resultado.
 
     Cada término corresponde a una de las 5 tablas dinámicas reales de esa
     hoja (verificado reconstruyendo los filtros desde el XML del libro y
-    contrastando contra los valores cacheados en F67/F81):
+    contrastando contra los valores cacheados en F67/F81). La actualización
+    de conexión directa (anexos, 2026-11) amplió los filtros: TIPO-REGISTRO
+    20, TIPO DE MENSAJE 0220 (junto a 0210) y COD-TIPO-TRANS 12:
       pivot5 ($A$3)  -> TIPO-REGISTRO in [12,15], sin más filtros
-      pivot4 ($E$4)  -> FIID=0013, TIPO-REGISTRO in [01,21], TIPO DE MENSAJE=0210,
-                        COD-TIPO-TRANS in [10,15], CODIGO-RESP in [000,001]
-      pivot1 ($E$56) -> FIID=0013, TIPO-REGISTRO in [01,21], TIPO DE MENSAJE=0420,
+      pivot4 ($E$4)  -> FIID=0013, TIPO-REGISTRO in [01,20,21], TIPO DE MENSAJE in [0210,0220],
+                        COD-TIPO-TRANS in [10,12,15], CODIGO-RESP in [000,001]
+      pivot1 ($E$56) -> FIID=0013, TIPO-REGISTRO in [01,20,21], TIPO DE MENSAJE=0420,
                         COD-TIPO-TRANS=14 (sin filtro de CODIGO-RESP ni de indicador)
-      pivot3 ($E$27) -> FIID=0013, TIPO-REGISTRO in [01,21], TIPO DE MENSAJE=0420,
-                        COD-TIPO-TRANS in [10,14,15], CODIGO-RESP in [000,001]
-      pivot2 ($E$42) -> FIID=0013, TIPO-REGISTRO in [01,21], TIPO DE MENSAJE=0210,
+      pivot3 ($E$27) -> FIID=0013, TIPO-REGISTRO in [01,20,21], TIPO DE MENSAJE=0420,
+                        COD-TIPO-TRANS in [10,12,14,15], CODIGO-RESP in [000,001]
+      pivot2 ($E$42) -> FIID=0013, TIPO-REGISTRO in [01,20,21], TIPO DE MENSAJE in [0210,0220],
                         COD-TIPO-TRANS=14, CODIGO-RESP in [000,001]
     """
-    monto = df.get("MONTO-1", pd.Series(dtype=float))
-    tipo_reg = df.get("TIPO-REGISTRO", pd.Series(dtype=str))
-    fiid = df.get("FIID SPONSOR", pd.Series(dtype=str))
-    tipo_msg = df.get("TIPO DE MENSAJE", pd.Series(dtype=str))
-    cod_tipo = df.get("COD-TIPO-TRANS", pd.Series(dtype=str))
-    codigo_resp = df.get(" CODIGO-RESP", pd.Series(dtype=str))
-    indicador = df.get("INDICADOR INTER/NACIONAL", pd.Series(dtype=str))
+    monto = pd.to_numeric(df["MONTO-1"], errors="coerce")
+    tipo_reg = df["TIPO-REGISTRO"]
+    tipo_msg = df["TIPO DE MENSAJE"]
+    cod_tipo = df["COD-TIPO-TRANS"]
+    indicador = df["INDICADOR INTER/NACIONAL"]
 
-    cond_fiid = fiid.eq("0013")
-    cond_resp = codigo_resp.isin(["000", "001"])
-    cond_reg_01_21 = tipo_reg.isin(["01", "21"])
-    cond_msg_0210 = tipo_msg.eq("0210")
+    cond_fiid = df["FIID SPONSOR"].eq("0013")
+    cond_resp = df[" CODIGO-RESP"].isin(["000", "001"])
+    cond_reg = tipo_reg.isin(["01", "20", "21"])
+    cond_msg_0210_0220 = tipo_msg.isin(["0210", "0220"])
     cond_msg_0420 = tipo_msg.eq("0420")
 
-    pivot5_total = monto[tipo_reg.isin(["12", "15"])].sum()
-
-    base_pivot4 = cond_fiid & cond_reg_01_21 & cond_msg_0210 & cod_tipo.isin(["10", "15"]) & cond_resp
-    pivot4_total_n = monto[base_pivot4 & indicador.eq("N")].sum()
-    pivot4_total_i = monto[base_pivot4 & indicador.eq("I")].sum()
-
-    pivot1_total = monto[cond_fiid & cond_reg_01_21 & cond_msg_0420 & cod_tipo.eq("14")].sum()
-
-    base_pivot3 = cond_fiid & cond_reg_01_21 & cond_msg_0420 & cod_tipo.isin(["10", "14", "15"]) & cond_resp
-    pivot3_total_n = monto[base_pivot3 & indicador.eq("N")].sum()
-    pivot3_total_i = monto[base_pivot3 & indicador.eq("I")].sum()
-
-    base_pivot2 = cond_fiid & cond_reg_01_21 & cond_msg_0210 & cod_tipo.eq("14") & cond_resp
-    pivot2_total_n = monto[base_pivot2 & indicador.eq("N")].sum()
-    pivot2_total_i = monto[base_pivot2 & indicador.eq("I")].sum()
-
-    valor_cinta_nacional = pivot5_total + pivot4_total_n + pivot1_total - pivot3_total_n - pivot2_total_n
-    valor_cinta_internacional = pivot4_total_i - pivot3_total_i - pivot2_total_i
+    base_pivot4 = cond_fiid & cond_reg & cond_msg_0210_0220 & cod_tipo.isin(["10", "12", "15"]) & cond_resp
+    base_pivot3 = cond_fiid & cond_reg & cond_msg_0420 & cod_tipo.isin(["10", "12", "14", "15"]) & cond_resp
+    base_pivot2 = cond_fiid & cond_reg & cond_msg_0210_0220 & cod_tipo.eq("14") & cond_resp
 
     return {
-        "pivot5_total": pivot5_total,
-        "pivot4_total_n": pivot4_total_n,
-        "pivot1_total": pivot1_total,
-        "pivot3_total_n": pivot3_total_n,
-        "pivot2_total_n": pivot2_total_n,
-        "valor_cinta_nacional": valor_cinta_nacional,
-        "pivot4_total_i": pivot4_total_i,
-        "pivot3_total_i": pivot3_total_i,
-        "pivot2_total_i": pivot2_total_i,
-        "valor_cinta_internacional": valor_cinta_internacional,
+        "pivot5_total": monto[tipo_reg.isin(["12", "15"])].sum(),
+        "pivot4_total_n": monto[base_pivot4 & indicador.eq("N")].sum(),
+        "pivot4_total_i": monto[base_pivot4 & indicador.eq("I")].sum(),
+        "pivot1_total": monto[cond_fiid & cond_reg & cond_msg_0420 & cod_tipo.eq("14")].sum(),
+        "pivot3_total_n": monto[base_pivot3 & indicador.eq("N")].sum(),
+        "pivot3_total_i": monto[base_pivot3 & indicador.eq("I")].sum(),
+        "pivot2_total_n": monto[base_pivot2 & indicador.eq("N")].sum(),
+        "pivot2_total_i": monto[base_pivot2 & indicador.eq("I")].sum(),
     }
+
+
+def _valor_cinta(sumas: dict) -> dict:
+    """
+    Convierte las sumas crudas (centavos) a pesos y aplica la fórmula del
+    VALOR CINTA. Recibe el dict de _sumas_valor_cinta (acumulado sobre los
+    bloques que correspondan: un día, o todos).
+    """
+    v = {clave: valor / 100 for clave, valor in sumas.items()}
+
+    v["valor_cinta_nacional"] = (
+        v["pivot5_total"] + v["pivot4_total_n"] + v["pivot1_total"] - v["pivot3_total_n"] - v["pivot2_total_n"]
+    )
+    v["valor_cinta_internacional"] = v["pivot4_total_i"] - v["pivot3_total_i"] - v["pivot2_total_i"]
+    return v
 
 
 def _layout_valor_cinta(v: dict) -> list:
@@ -266,42 +311,40 @@ def _detalle_dinamicas(v: dict) -> pd.DataFrame:
     """
     return pd.DataFrame([
         {"Concepto": "TIPO-REGISTRO 12/15 (sin más filtros)", "Valor": v["pivot5_total"]},
-        {"Concepto": "TIPO-REG 01/21, MENSAJE 0210, COD-TIPO-TRANS 10/15, RESP 000-001, Indicador N", "Valor": v["pivot4_total_n"]},
-        {"Concepto": "TIPO-REG 01/21, MENSAJE 0420, COD-TIPO-TRANS 14 (todos los indicadores, sin filtro de RESP)", "Valor": v["pivot1_total"]},
-        {"Concepto": "menos: TIPO-REG 01/21, MENSAJE 0420, COD-TIPO-TRANS 10/14/15, RESP 000-001, Indicador N", "Valor": -v["pivot3_total_n"]},
-        {"Concepto": "menos: TIPO-REG 01/21, MENSAJE 0210, COD-TIPO-TRANS 14, RESP 000-001, Indicador N", "Valor": -v["pivot2_total_n"]},
+        {"Concepto": "TIPO-REG 01/20/21, MENSAJE 0210/0220, COD-TIPO-TRANS 10/12/15, RESP 000-001, Indicador N", "Valor": v["pivot4_total_n"]},
+        {"Concepto": "TIPO-REG 01/20/21, MENSAJE 0420, COD-TIPO-TRANS 14 (todos los indicadores, sin filtro de RESP)", "Valor": v["pivot1_total"]},
+        {"Concepto": "menos: TIPO-REG 01/20/21, MENSAJE 0420, COD-TIPO-TRANS 10/12/14/15, RESP 000-001, Indicador N", "Valor": -v["pivot3_total_n"]},
+        {"Concepto": "menos: TIPO-REG 01/20/21, MENSAJE 0210/0220, COD-TIPO-TRANS 14, RESP 000-001, Indicador N", "Valor": -v["pivot2_total_n"]},
         {"Concepto": "VALOR CINTA NACIONAL", "Valor": v["valor_cinta_nacional"]},
-        {"Concepto": "TIPO-REG 01/21, MENSAJE 0210, COD-TIPO-TRANS 10/15, RESP 000-001, Indicador I", "Valor": v["pivot4_total_i"]},
-        {"Concepto": "menos: TIPO-REG 01/21, MENSAJE 0420, COD-TIPO-TRANS 10/14/15, RESP 000-001, Indicador I", "Valor": -v["pivot3_total_i"]},
-        {"Concepto": "menos: TIPO-REG 01/21, MENSAJE 0210, COD-TIPO-TRANS 14, RESP 000-001, Indicador I", "Valor": -v["pivot2_total_i"]},
+        {"Concepto": "TIPO-REG 01/20/21, MENSAJE 0210/0220, COD-TIPO-TRANS 10/12/15, RESP 000-001, Indicador I", "Valor": v["pivot4_total_i"]},
+        {"Concepto": "menos: TIPO-REG 01/20/21, MENSAJE 0420, COD-TIPO-TRANS 10/12/14/15, RESP 000-001, Indicador I", "Valor": -v["pivot3_total_i"]},
+        {"Concepto": "menos: TIPO-REG 01/20/21, MENSAJE 0210/0220, COD-TIPO-TRANS 14, RESP 000-001, Indicador I", "Valor": -v["pivot2_total_i"]},
         {"Concepto": "VALOR CINTA INTERNACIONAL", "Valor": v["valor_cinta_internacional"]},
     ])
 
 
-# ─────────────────────────────────────────────────────────────
-# ARCHIVO 3 — VALOR CINTA (nacional e internacional)
-# ─────────────────────────────────────────────────────────────
+
 @manejar_errores
-def generar_archivo_3(df: pd.DataFrame) -> dict:
+def generar_archivo_3(bloques) -> dict:
     """
-    "Hoja1" calcula el VALOR CINTA sobre TODO el df base combinado (suma
-    de todos los días seleccionados) — nunca se segrega por día.
-    "Detalle Dinamicas" sí se genera una hoja por día (columna "__dia"),
-    para poder revisar el desglose de cada fecha por separado.
+    "Hoja1" calcula el VALOR CINTA sobre TODOS los días seleccionados
+    (suma de las sumas de cada día) — nunca se segrega por día.
+    "Detalle Dinamicas" sí se genera una hoja por día, para poder revisar
+    el desglose de cada fecha por separado. `bloques` solo necesita los
+    campos de CAMPOS_VALOR_CINTA.
     """
-    df = df.copy()
-    if "MONTO-1" in df.columns:
-        # MONTO-1 viene como texto de ancho fijo (13 dígitos) con 2 decimales
-        # implícitos en los últimos 2 dígitos, ej. "0000001464000" -> 14640.00.
-        df["MONTO-1"] = pd.to_numeric(df["MONTO-1"], errors="coerce") / 100
+    por_dia = {}
+    for dia, df in bloques:
+        sumas = _sumas_valor_cinta(df)
+        acumulado = por_dia.setdefault(dia, dict.fromkeys(sumas, 0.0))
+        for clave, valor in sumas.items():
+            acumulado[clave] += valor
 
-    hojas = {"Hoja1": _layout_valor_cinta(_calcular_valor_cinta(df))}
+    if not por_dia:
+        raise ValueError("Los archivos seleccionados no tienen líneas para procesar.")
 
-    if "__dia" in df.columns:
-        for dia in sorted(df["__dia"].dropna().unique()):
-            subconjunto = df[df["__dia"] == dia]
-            hojas[f"Detalle Dinamicas {dia}"] = _detalle_dinamicas(_calcular_valor_cinta(subconjunto))
-    else:
-        hojas["Detalle Dinamicas"] = _detalle_dinamicas(_calcular_valor_cinta(df))
-
+    total = {clave: sum(sumas[clave] for sumas in por_dia.values()) for clave in next(iter(por_dia.values()))}
+    hojas = {"Hoja1": _layout_valor_cinta(_valor_cinta(total))}
+    for dia in sorted(por_dia):
+        hojas[f"Detalle Dinamicas {dia}"] = _detalle_dinamicas(_valor_cinta(por_dia[dia]))
     return hojas
