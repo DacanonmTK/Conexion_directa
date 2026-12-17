@@ -17,7 +17,7 @@ del archivo.
 Bucle de menú (`while True` en `main.py`) sin clases, con un único estado de sesión en memoria:
 
 ```python
-estado = {"rutas": [], "df": None}
+estado = {"rutas": []}
 ```
 
 Grafo de dependencias entre módulos (todos dentro de `src/`, salvo
@@ -25,10 +25,10 @@ Grafo de dependencias entre módulos (todos dentro de `src/`, salvo
 
 ```
 main.py
- ├─ src/config.py      (ARCHIVO_1, ARCHIVO_2, ARCHIVO_3, LAYOUT)
- ├─ src/lector.py      (construir_dataframe, leer_lineas) → config.py, utils.py
+ ├─ src/config.py      (ARCHIVO_1, ARCHIVO_2, ARCHIVO_3, LAYOUT, BLOQUE_LINEAS)
+ ├─ src/lector.py      (leer_bloques, construir_dataframe, volcar_bloque, leer_volcado) → config.py
  ├─ src/validador.py   (extraer_dia, seleccionar_archivos)  → utils.py
- ├─ src/reglas.py      (generar_archivo_1/2/3)              → utils.py
+ ├─ src/reglas.py      (generar_archivo_1/2/3)              → lector.py, utils.py
  ├─ src/exportador.py  (guardar_con_formato)                → utils.py
  └─ src/utils.py       (manejar_errores, logger, limpiar_pantalla, pausar) → config.py (CARPETA_LOGS)
 ```
@@ -42,21 +42,23 @@ archivo(s) plano(s) .txt (ancho fijo)
         │  validador.seleccionar_archivos()   → List[Path] (diálogo Tk multi-selección)
         │  validador.extraer_dia(ruta)        → día "DD" por archivo
         ▼
-lector.leer_lineas(ruta)            → líneas de texto crudas
+main._bloques_por_dia(archivos)     → generador de (dia, DataFrame) — un bloque de BLOQUE_LINEAS líneas a la vez
+        │  lector.leer_bloques(ruta)  → líneas de texto → lector.construir_dataframe(lineas)
+        │                               (1 fila por línea, columnas = LAYOUT, todo str)
         ▼
-lector.construir_dataframe(lineas)  → DataFrame (1 fila por línea, columnas = LAYOUT, todo str)
-        │  main.py: df_parcial["__dia"] = dia   (por cada archivo)
-        │  pd.concat(partes, ignore_index=True) → DataFrame base combinado
-        ▼
-reglas.generar_archivo_N(df_base)   → dict {"NombreHoja": DataFrame | lista_de_celdas}
+reglas.generar_archivo_N(bloques, ...) → dict {"NombreHoja": (total_filas, bloques) | DataFrame | lista_de_celdas}
+        │  (Archivos 1/2: filtra cada bloque y vuelca las filas que pasan a archivos temporales;
+        │   Archivo 3: acumula sumas, memoria constante)
         ▼
 exportador.guardar_con_formato(ARCHIVO_N, hojas) → .xlsx en salidas/, devuelve True/None
 ```
 
+Ningún paso tiene el archivo (ni el universo consolidado) completo en memoria; ver sección 6e.
+
 Decisiones de diseño clave:
 
-- **Sin caché entre opciones del menú**: cada vez que se elige generar el Archivo 1, 2 o 3, `_construir_dataframe_base()` (`main.py:65-110`) relee los archivos planos desde disco y reconstruye el DataFrame desde cero. Es deliberado, para no trabajar con datos desactualizados si el usuario reemplazó el archivo plano entre generaciones — el costo es releer archivos de ~130+ MB cada vez.
-- **Archivo 3 es independiente de Archivo 1 y 2**: siempre parte del `df` base sin filtrar, nunca de los resultados de `generar_archivo_1`/`generar_archivo_2`.
+- **Sin caché entre opciones del menú**: cada vez que se elige generar el Archivo 1, 2 o 3, `_generar_archivo()` (`main.py`) relee los archivos planos desde disco. Es deliberado, para no trabajar con datos desactualizados si el usuario reemplazó el archivo plano entre generaciones — el costo es releer archivos de ~700 MB cada vez.
+- **Archivo 3 es independiente de Archivo 1 y 2**: siempre parte de los bloques sin filtrar, nunca de los resultados de `generar_archivo_1`/`generar_archivo_2`.
 
 ## 2. Estructura del archivo plano de entrada (LAYOUT)
 
@@ -147,7 +149,7 @@ df = pd.DataFrame(columnas)
   Ejemplo: `"0000001464000"` → `14640.00`.
 - **Nombres de campo con espacios inconsistentes son literales e intencionales** — deben citarse tal cual en el código, no normalizarse: `" CODIGO-RESP"` (espacio inicial), `"NUMEROS - CUOTAS "` (espacio final), `"COMISION -  FINANCIERA - ADQUIRIENTE"` (doble espacio interno).
 - **`DISPOSITIVO`** (inicio 519, longitud 2) cae numéricamente dentro del rango que ocupa `PLANO` (423-547). Es intencional según comentario explícito en `src/config.py:78-80` — cada campo se extrae de forma independiente por sus propias coordenadas, no hay conflicto técnico.
-- `leer_lineas` solo descarta líneas vacías; no valida que cada línea tenga el ancho total esperado. Una línea más corta produce menos caracteres o cadena vacía en los campos finales, sin lanzar error.
+- `leer_bloques` solo descarta líneas vacías; no valida que cada línea tenga el ancho total esperado. Una línea más corta produce menos caracteres o cadena vacía en los campos finales, sin lanzar error.
 
 ## 3. Selección múltiple de archivos y etiquetado por día
 
@@ -157,11 +159,11 @@ df = pd.DataFrame(columnas)
 
 **Fallback interactivo** si el nombre no calza: imprime advertencia y entra en un bucle pidiendo el día por consola (1-2 dígitos), validado con `dia.isdigit() and 1 <= len(dia) <= 2` y normalizado con `.zfill(2)`. Nunca asume un valor por defecto — ningún archivo queda mal etiquetado en silencio.
 
-**Propagación de `__dia`**: ocurre en `main.py:_construir_dataframe_base()`, no en `src/validador.py` ni `src/lector.py`. Por cada ruta: se extrae el día, se leen las líneas, se construye el DataFrame parcial, se le asigna `df_parcial["__dia"] = dia` a todas sus filas, y se acumula. Al final: `df = pd.concat(partes, ignore_index=True)`. Si un archivo falla en cualquier paso, se omite con mensaje y se continúa con los demás.
+**Propagación del día**: ocurre en `main.py`, no en `src/validador.py` ni `src/lector.py`. `_resolver_archivos()` extrae el día de **todos** los archivos antes de leer nada (así las preguntas interactivas no interrumpen una lectura larga; un archivo sin día se omite con mensaje) y `_bloques_por_dia()` produce tuplas `(dia, DataFrame)` por bloque. El día viaja junto al DataFrame, ya no como columna `__dia`, y `reglas.py` solo conoce el día de cada bloque, no los límites de archivo. Si un archivo falla **a mitad de lectura** la corrida se aborta con mensaje (antes se omitía y se seguía con los demás): cifras parciales serían incorrectas, sobre todo en VALOR CINTA.
 
 ### Segregación por día vs. combinado (regla central de `src/reglas.py`)
 
-`_segregar_por_dia(df_base, hoja_filtrada, nombre_base)` genera una hoja `"NombreBase DD"` por cada día **presente en `df_base`** (no solo los que sobrevivieron el filtro de negocio), para que un día sin resultados igual produzca su hoja vacía con advertencia, en vez de desaparecer silenciosamente. Si `df_base` no tiene columna `__dia`, devuelve una sola hoja sin sufijo.
+`_generar_filtrado(...)` registra cada día visto en los bloques (no solo los que sobrevivieron el filtro de negocio) y genera una hoja `"NombreBase DD"` por cada uno, para que un día sin resultados igual produzca su hoja vacía con advertencia, en vez de desaparecer silenciosamente. La hoja de "TIPO 01" (Archivo 1) sale ordenada por `COD-TIPO-TRANS` (orden estable) sin ordenar en memoria: cada bloque se reparte en un archivo temporal por (día, código) y al exportar se leen los del día en orden de código.
 
 | Se segrega por día (una hoja por día) | Se mantiene combinada (todos los días juntos) |
 |---|---|
@@ -177,12 +179,14 @@ El sufijo de día se aplica **siempre**, incluso si solo se seleccionó un archi
 
 Conversión inicial: `MONTO-1` a numérico/100.
 
-**Hoja "TIPO 50"** (combinada):
+**Hoja "TIPO 50"** (combinada) — registros 50, más los 51 autorizados y patrocinados por el banco:
 ```python
-cond_red = RED-LOGICA isin ["VISN", "VISA"]
-cond_tipo_50 = TIPO-REGISTRO == "50"
+cond_red     = RED-LOGICA isin ["VISN", "VISA"]                    # aplica también a los 51
+cond_tipo_51 = TIPO-REGISTRO == "51" & FIID-AUTORIZA == "0013" & FIID SPONSOR == "0013"
+cond_tipo_50 = TIPO-REGISTRO == "50" | cond_tipo_51
 hoja1 = df[cond_red & cond_tipo_50]
 ```
+Los registros 50 no tienen filtro de FIID; los 51 exigen **ambos** FIID en `"0013"`.
 
 **Hoja "TIPO 01 \<día\>"** (segregada):
 ```python
@@ -215,16 +219,16 @@ hoja1 = df[TIPO-REGISTRO isin ["12", "15"]]
 
 **Hoja "RECH EP \<día\>"** (segregada):
 ```python
-cond_tipo_01_20      = TIPO-REGISTRO isin ["01", "20"]        # nota: "20", no "21"
+cond_tipo_01_20_21   = TIPO-REGISTRO isin ["01", "20", "21"]
 cond_FIID_SPONSOR    = FIID SPONSOR == "0013"
-cond_TIPO_DE_MENSAJE = TIPO DE MENSAJE isin ["0210", "0420"]
-cond_COD_TIPO_TRANS  = COD-TIPO-TRANS isin ["10", "14", "15"]
+cond_TIPO_DE_MENSAJE = TIPO DE MENSAJE isin ["0210", "0220", "0420"]
+cond_COD_TIPO_TRANS  = COD-TIPO-TRANS isin ["10", "12", "14", "15"]
 cond_CODIGO_RESP     = " CODIGO-RESP" between "000" y "009"
-hoja2 = df[cond_tipo_01_20 & cond_FIID_SPONSOR & cond_TIPO_DE_MENSAJE & cond_COD_TIPO_TRANS & cond_CODIGO_RESP]
+hoja2 = df[cond_tipo_01_20_21 & cond_FIID_SPONSOR & cond_TIPO_DE_MENSAJE & cond_COD_TIPO_TRANS & cond_CODIGO_RESP]
 ```
 A diferencia de Archivo 1: no filtra `RED-LOGICA`, no hay negativización de MONTO-1, no hay `sort_values` explícito.
 
-> **Nota de auditoría**: Archivo 2 usa `TIPO-REGISTRO isin ["01","20"]`, mientras que los pivots de Archivo 3 (VALOR CINTA) usan `isin ["01","21"]` — códigos "20" y "21" son literalmente distintos. Está así en ambos bloques del código fuente; conviene confirmar con negocio si es intencional o un typo heredado del Excel original.
+> **Nota de auditoría (resuelta)**: antes Archivo 2 usaba `TIPO-REGISTRO isin ["01","20"]` y los pivots de Archivo 3 `isin ["01","21"]`. Con la actualización de conexión directa (ver "Actualización de conexión directa" más abajo) ambos usan `["01","20","21"]`.
 
 ### Archivo 3 — `generar_archivo_3(df)` → "Hoja1" (layout libre) + "Detalle Dinamicas \<día\>" (tabular)
 
@@ -235,10 +239,10 @@ Replica las fórmulas `GETPIVOTDATA` reales de la hoja "TABLA" del libro de estr
 | Término | Condiciones | Nace de |
 |---|---|---|
 | `pivot5_total` | `TIPO-REGISTRO isin [12,15]` — sin más filtros | Tabla dinámica en `$A$3` |
-| `pivot4_total_n` / `pivot4_total_i` | `FIID=0013 & TIPO-REGISTRO isin[01,21] & TIPO DE MENSAJE=0210 & COD-TIPO-TRANS isin[10,15] & CODIGO-RESP isin[000,001]`, separado por `INDICADOR INTER/NACIONAL` (N / I) | Tabla dinámica en `$E$4` |
-| `pivot1_total` | `FIID=0013 & TIPO-REGISTRO isin[01,21] & TIPO DE MENSAJE=0420 & COD-TIPO-TRANS=14` — **sin** filtro de CODIGO-RESP ni de indicador (suma N+I+blanco todo junto) | Tabla dinámica en `$E$56` |
-| `pivot3_total_n` / `pivot3_total_i` | `FIID=0013 & TIPO-REGISTRO isin[01,21] & TIPO DE MENSAJE=0420 & COD-TIPO-TRANS isin[10,14,15] & CODIGO-RESP isin[000,001]` | Tabla dinámica en `$E$27` |
-| `pivot2_total_n` / `pivot2_total_i` | `FIID=0013 & TIPO-REGISTRO isin[01,21] & TIPO DE MENSAJE=0210 & COD-TIPO-TRANS=14 & CODIGO-RESP isin[000,001]` | Tabla dinámica en `$E$42` |
+| `pivot4_total_n` / `pivot4_total_i` | `FIID=0013 & TIPO-REGISTRO isin[01,20,21] & TIPO DE MENSAJE isin[0210,0220] & COD-TIPO-TRANS isin[10,12,15] & CODIGO-RESP isin[000,001]`, separado por `INDICADOR INTER/NACIONAL` (N / I) | Tabla dinámica en `$E$4` |
+| `pivot1_total` | `FIID=0013 & TIPO-REGISTRO isin[01,20,21] & TIPO DE MENSAJE=0420 & COD-TIPO-TRANS=14` — **sin** filtro de CODIGO-RESP ni de indicador (suma N+I+blanco todo junto) | Tabla dinámica en `$E$56` |
+| `pivot3_total_n` / `pivot3_total_i` | `FIID=0013 & TIPO-REGISTRO isin[01,20,21] & TIPO DE MENSAJE=0420 & COD-TIPO-TRANS isin[10,12,14,15] & CODIGO-RESP isin[000,001]` | Tabla dinámica en `$E$27` |
+| `pivot2_total_n` / `pivot2_total_i` | `FIID=0013 & TIPO-REGISTRO isin[01,20,21] & TIPO DE MENSAJE isin[0210,0220] & COD-TIPO-TRANS=14 & CODIGO-RESP isin[000,001]` | Tabla dinámica en `$E$42` |
 
 Fórmulas finales:
 ```python
@@ -252,7 +256,20 @@ Este mapeo fue **verificado exacto** contrastando contra los valores cacheados e
 
 `_detalle_dinamicas(v)` produce un DataFrame `["Concepto","Valor"]` con el desglose auditable de los 10 componentes (5 nacionales + 5 internacionales, incluyendo cada total), describiendo el filtro real aplicado en cada concepto.
 
-En `generar_archivo_3`: "Hoja1" se calcula una sola vez sobre todo `df` (nunca se segrega por día); "Detalle Dinamicas" se genera una vez por cada día en `__dia`.
+### Actualización de conexión directa (2026-11)
+
+Cambios pedidos por negocio (`anexos.txt`) y decisiones confirmadas con el dueño del proceso:
+
+| Archivo / hoja | Cambio | Decisión registrada |
+|---|---|---|
+| 1 — "TIPO 50" | Se agregan los `TIPO-REGISTRO 51` con `FIID-AUTORIZA = FIID SPONSOR = "0013"` | Van en la misma hoja "TIPO 50" (no hoja nueva); también se exige `RED-LOGICA` VISN/VISA |
+| 1 — "TIPO 01 \<día\>" | Ninguno | Se deja igual: **no** recibe `0220` ni `COD-TIPO-TRANS 12` |
+| 2 — "RECH EP \<día\>" | `TIPO-REGISTRO` +`21`, `TIPO DE MENSAJE` +`0220`, `COD-TIPO-TRANS` +`12` | El "220" del anexo es `"0220"` (campo de 4 posiciones) |
+| 3 — pivots VALOR CINTA | `TIPO-REGISTRO` +`20` en las 4 tablas que filtraban `01/21`; `0220` junto a `0210` (pivot4, pivot2); `COD 12` en pivot4 y pivot3 | "Aplica todo lo preguntado" en las tablas dinámicas |
+
+Consecuencia: el VALOR CINTA deja de replicar exactamente las tablas dinámicas del libro original (`ESTRUC CINTA POS DEPOS FINAL V3.xlsx`), cuya verificación exacta (F67/F81) corresponde a los filtros anteriores. Pruebas: `tests/test_reglas.py`.
+
+En `generar_archivo_3`: `_sumas_valor_cinta(df)` calcula, por bloque, las 8 sumas crudas (en centavos, sin dividir entre 100, para que la suma entre bloques sea exacta) y se acumulan por día; `_valor_cinta(sumas)` divide entre 100 y aplica la fórmula nacional/internacional al final. "Hoja1" usa la suma de todos los días (nunca se segrega por día); "Detalle Dinamicas" se genera una vez por cada día. Solo se parsean los 7 campos de `CAMPOS_VALOR_CINTA`.
 
 ## 5. Manejo de errores
 
@@ -265,24 +282,24 @@ En `generar_archivo_3`: "Hoja1" se calcula una sola vez sobre todo `df` (nunca s
 | `ValueError` | `[!] Error de datos o configuración: {e}` | `logger.error` |
 | `Exception` genérico | `[!] Ocurrió un error inesperado: {e}` | `logger.exception` (traceback completo) |
 
-Aplicado a las funciones públicas: `leer_lineas`, `construir_dataframe`, `generar_archivo_1/2/3`, `guardar_con_formato`, `seleccionar_archivos`, `extraer_dia`. Las funciones internas de `src/reglas.py` (`_segregar_por_dia`, `_calcular_valor_cinta`, `_layout_valor_cinta`, `_detalle_dinamicas`) no llevan el decorador — su fallo se propaga a la función pública que sí lo tiene.
+Aplicado a las funciones públicas: `generar_archivo_1/2/3`, `guardar_con_formato`, `seleccionar_archivos`, `extraer_dia`. Las funciones internas de `src/reglas.py` (`_generar_filtrado`, `_sumas_valor_cinta`, `_valor_cinta`, `_layout_valor_cinta`, `_detalle_dinamicas`) y los generadores (`lector.leer_bloques`, los iterables `bloques`) no llevan el decorador — su fallo se propaga a la función pública que sí lo tiene (en un generador, el decorador solo envolvería su creación, no la iteración, donde ocurren los errores de lectura).
 
 **Señal de éxito/fracaso explícita**: `guardar_con_formato` devuelve `True` solo si `wb.save(path)` completó sin excepción; si `manejar_errores` capturó algo (ej. `PermissionError` por archivo abierto en Excel), nunca llega al `return True` y el decorador devuelve `None`. `main.py` usa `if not guardar_con_formato(...)` en las 3 opciones de generación para distinguir "se guardó" de "falló silenciosamente" y no mostrar un falso `[OK]` tras un fallo real.
 
 ## 6. Generación de Excel (`src/exportador.py`)
 
-`guardar_con_formato(path, hojas)` crea un único `xlsxwriter.Workbook(path, {"constant_memory": True})` para **todas** las hojas, sean `pd.DataFrame` (`_escribir_hoja_dataframe`) o de posición libre (`_escribir_hoja_libre`). `constant_memory` transmite cada fila directamente a disco sin mantener el worksheet completo en memoria — igual que el modo `write_only` de openpyxl (motor usado hasta esta ronda de optimización, ver sección 6c), pero midiendo 2.52x más rápido en un benchmark de validación sobre datos sintéticos del shape real (55 columnas, ~1.75M filas): 348s con XlsxWriter vs 878s con openpyxl `write_only`. `wb.use_zip64()` se habilita en cada workbook — sin esto, XlsxWriter lanza `FileSizeError` en cuanto el `.xlsx` comprimido supera ~4GB, algo real a esta escala (varios millones de filas × 55 columnas).
+`guardar_con_formato(path, hojas)` crea un único `xlsxwriter.Workbook(path, {"constant_memory": True})` para **todas** las hojas, sean tabulares — `(total_filas, bloques)` o `pd.DataFrame` (`_escribir_hoja_tabular`) o de posición libre (`_escribir_hoja_libre`). `constant_memory` transmite cada fila directamente a disco sin mantener el worksheet completo en memoria — igual que el modo `write_only` de openpyxl (motor usado hasta esta ronda de optimización, ver sección 6c), pero midiendo 2.52x más rápido en un benchmark de validación sobre datos sintéticos del shape real (55 columnas, ~1.75M filas): 348s con XlsxWriter vs 878s con openpyxl `write_only`. `wb.use_zip64()` se habilita en cada workbook — sin esto, XlsxWriter lanza `FileSizeError` en cuanto el `.xlsx` comprimido supera ~4GB, algo real a esta escala (varios millones de filas × 55 columnas).
 
 La contrapartida de `constant_memory` es la misma que tenía `write_only` en openpyxl: **no admite acceso aleatorio a celdas** ni volver a tocar una fila ya escrita, y además exige que las celdas de una misma fila se escriban en **orden de columna estrictamente creciente**. Por eso:
 - Los formatos (encabezado: relleno `1F4E78`, negrita, blanco, centrado; moneda: `#,##0.00`) se crean **una sola vez** con `workbook.add_format(...)` al inicio de `guardar_con_formato`, y se reutiliza el mismo objeto `Format` en cada celda que lo necesite — a diferencia del motor anterior, que envolvía cada celda formateada en un `WriteOnlyCell` nuevo.
 - `freeze_panes`/`set_column` no tienen la restricción de orden que sí tenía `column_dimensions` en openpyxl `write_only` (podían fijarse solo antes del primer `append`); en XlsxWriter se pueden llamar en cualquier momento antes de `workbook.close()`, pero por claridad se siguen fijando antes de escribir filas.
 - **`_escribir_hoja_libre`** arma una grilla completa en memoria (`list[list]`, de la fila 1 a la última fila usada, columna A a la última columna usada, con `None` en las posiciones sin celda definida) a partir de la lista de celdas de posición libre, y la vuelca fila por fila con `worksheet.write_row(...)` (o `write()` celda por celda cuando la fila tiene alguna celda en negrita) — las columnas conservan su posición real (D, E, F...) para que la plantilla replicada (ver `_layout_valor_cinta` en `src/reglas.py`) no cambie de posición.
 
-**`_escribir_hoja_dataframe`**: `_clasificar_columnas(df)` determina, por nombre de columna, qué formato de número aplica — solo `"monto"`/`"valor"` en el nombre (minúsculas) → `#,##0.00`; **las columnas `"fecha"` ya no reciben ningún `number_format`** (ver nota más abajo, era costo sin beneficio visual). `_anchos_columnas(df)` calcula el ancho de cada columna con una **muestra** de las primeras `_FILAS_MUESTRA_ANCHO` (2000) filas (`df.head(2000)`), no con el DataFrame completo — con hojas de cientos de miles o millones de filas (ej. un consolidado de 3-4 archivos planos de ~1M filas cada uno), recorrer las 55 columnas completas solo para un ancho visual aproximado es un costo real; el ancho es cosmético, nunca afecta los datos. El `fillna("")` antes de `astype(str)` es necesario porque, en pandas 3.x (la versión instalada en este entorno), `astype(str)` sobre un `NaN` de una columna `float64` (ej. `MONTO-1` cuando `pd.to_numeric(..., errors="coerce")` no pudo convertir el valor) **ya no produce la cadena `"nan"`** como en pandas < 3 — deja el `NaN` como `float`, y `.map(len)` revienta con `TypeError: object of type 'float' has no len()`; esto rompía la generación de cualquier hoja con al menos una fila cuyo `MONTO-1` no se pudo convertir, un caso real y común (filas con el campo en blanco). Los valores de fila se preparan con `df.astype(object).where(df.notna(), None).values.tolist()` (`NaN`/`NaT` → `None`, porque XlsxWriter no acepta `NaN` como valor de celda). Con `indices_formato` (precalculado una sola vez por hoja, normalmente solo `MONTO-1`) acotado a 1-2 columnas de 55, cada fila se escribe en tramos: `worksheet.write_row(fila, inicio, bloque_sin_formato)` para los tramos sin formato y `worksheet.write(fila, idx, valor, fmt_moneda)` para la celda puntual con formato, en orden de columna creciente — en vez de recorrer las 55 columnas de cada fila para decidir esto.
+**`_escribir_hoja_tabular` / `_escribir_filas`** (sección 6e: reciben la hoja por bloques): `_clasificar_columnas(columnas)` determina, por nombre de columna, qué formato de número aplica — solo `"monto"`/`"valor"` en el nombre (minúsculas) → `#,##0.00`; **las columnas `"fecha"` ya no reciben ningún `number_format`** (ver nota más abajo, era costo sin beneficio visual). `_anchos_columnas(columnas, muestra)` calcula (sobre el primer bloque) el ancho de cada columna con una **muestra** de las primeras `_FILAS_MUESTRA_ANCHO` (2000) filas (`df.head(2000)`), no con el DataFrame completo — con hojas de cientos de miles o millones de filas (ej. un consolidado de 3-4 archivos planos de ~1M filas cada uno), recorrer las 55 columnas completas solo para un ancho visual aproximado es un costo real; el ancho es cosmético, nunca afecta los datos. El `fillna("")` antes de `astype(str)` es necesario porque, en pandas 3.x (la versión instalada en este entorno), `astype(str)` sobre un `NaN` de una columna `float64` (ej. `MONTO-1` cuando `pd.to_numeric(..., errors="coerce")` no pudo convertir el valor) **ya no produce la cadena `"nan"`** como en pandas < 3 — deja el `NaN` como `float`, y `.map(len)` revienta con `TypeError: object of type 'float' has no len()`; esto rompía la generación de cualquier hoja con al menos una fila cuyo `MONTO-1` no se pudo convertir, un caso real y común (filas con el campo en blanco). Los valores de fila se preparan con `df.astype(object).where(df.notna(), None).values.tolist()` (`NaN`/`NaT` → `None`, porque XlsxWriter no acepta `NaN` como valor de celda). Con `indices_formato` (precalculado una sola vez por hoja, normalmente solo `MONTO-1`) acotado a 1-2 columnas de 55, cada fila se escribe en tramos: `worksheet.write_row(fila, inicio, bloque_sin_formato)` para los tramos sin formato y `worksheet.write(fila, idx, valor, fmt_moneda)` para la celda puntual con formato, en orden de columna creciente — en vez de recorrer las 55 columnas de cada fila para decidir esto.
 
 > **Nota de rendimiento — aplicada**: las columnas `"fecha"` recibían `number_format = "DD/MM/YYYY"` aunque `lector.py`/`reglas.py` nunca convierten esos campos a un tipo fecha real (siguen siendo texto, ej. `"20260813"`) — Excel ignora `number_format` sobre celdas de texto, así que ese formato no tenía ningún efecto visual, pero igual costaba tiempo de escritura. Se detectó al medir el benchmark de la sección 6c (~1.75M filas combinadas en Archivo 2 tardaron 690s en escribirse con el motor anterior) y se eliminó como parte del cambio de motor a XlsxWriter (sección 6d) — si en el futuro se necesita mostrar la fecha con formato real en Excel, primero hay que convertir la columna a un tipo fecha/datetime real en `reglas.py`, y solo entonces reincorporarla a `_clasificar_columnas`.
 
-**Partición de hojas de más de 1,000,000 de filas**: Excel tiene un límite real de 1,048,576 filas por hoja (encabezado incluido). `_particionar_hoja_grande(nombre_hoja, df)` se aplica a cada hoja `pd.DataFrame` justo antes de escribirse (dentro de `guardar_con_formato`, antes de crear el `Workbook`): si `len(df) > LIMITE_FILAS_HOJA` (constante = 1,000,000), la divide en `math.ceil(len(df) / LIMITE_FILAS_HOJA)` hojas consecutivas de hasta 1,000,000 filas cada una, **sin reordenar filas** (bloques secuenciales vía `df.iloc[inicio:fin]`), nombradas `"{nombre_hoja} (1)"`, `"{nombre_hoja} (2)"`, etc. — no siempre 2 partes: si una hoja llegara a superar 2,000,000 de filas, se generarían 3 o más. Los nombres de parte se recortan a 31 caracteres (límite de Excel para nombres de hoja) como resguardo, aunque con los nombres de hoja actuales del proyecto (ej. `"TIPO 50"`, `"RECH EP 13"`) nunca se acerca a ese límite. Cada parte se escribe como una hoja independiente completa (encabezado, formato de moneda/fecha, ancho de columna, `freeze_panes`), igual que cualquier otra hoja. Esto se hace de forma genérica en `exportador.py` (no en `src/reglas.py`) para las hojas de **cualquiera** de los 3 archivos, aunque en la práctica solo "TIPO 50" (Archivo 1) y "TIPO 12-15" (Archivo 2) —las combinadas que nunca se segregan por día— tienen probabilidad real de acercarse al límite. Cuando esto ocurre se avisa en consola y en el log (`logger.info`), igual que el aviso ya existente de hoja vacía. Las hojas de posición libre (`_escribir_hoja_libre`) nunca se particionan — son fijas y pequeñas por diseño.
+**Partición de hojas de más de 1,000,000 de filas**: Excel tiene un límite real de 1,048,576 filas por hoja (encabezado incluido). `_nombres_particiones(nombre_hoja, total_filas)` decide los nombres antes de escribir (el total de filas se conoce de antemano) y `_escribir_hoja_tabular` abre la hoja siguiente al llegar al límite: si `total_filas > LIMITE_FILAS_HOJA` (constante = 1,000,000), la divide en `math.ceil(total_filas / LIMITE_FILAS_HOJA)` hojas consecutivas de hasta 1,000,000 filas cada una, **sin reordenar filas** (bloques secuenciales; un bloque que cruza el límite se parte donde haga falta), nombradas `"{nombre_hoja} (1)"`, `"{nombre_hoja} (2)"`, etc. — no siempre 2 partes: si una hoja llegara a superar 2,000,000 de filas, se generarían 3 o más. Los nombres de parte se recortan a 31 caracteres (límite de Excel para nombres de hoja) como resguardo, aunque con los nombres de hoja actuales del proyecto (ej. `"TIPO 50"`, `"RECH EP 13"`) nunca se acerca a ese límite. Cada parte se escribe como una hoja independiente completa (encabezado, formato de moneda/fecha, ancho de columna, `freeze_panes`), igual que cualquier otra hoja. Esto se hace de forma genérica en `exportador.py` (no en `src/reglas.py`) para las hojas de **cualquiera** de los 3 archivos, aunque en la práctica solo "TIPO 50" (Archivo 1) y "TIPO 12-15" (Archivo 2) —las combinadas que nunca se segregan por día— tienen probabilidad real de acercarse al límite. Cuando esto ocurre se avisa en consola y en el log (`logger.info`), igual que el aviso ya existente de hoja vacía. Las hojas de posición libre (`_escribir_hoja_libre`) nunca se particionan — son fijas y pequeñas por diseño.
 
 **Hojas vacías**: se escriben igual (con encabezados), pero se advierte en consola y en el log por cada una — no aborta la generación.
 
@@ -317,12 +334,12 @@ Con archivos reales de producción, donde las categorías de `TIPO-REGISTRO` no 
 
 ## 6c. Indicador de tiempo y rendimiento con consolidados de 3-4 archivos (2-4 millones de filas combinadas)
 
-**Indicador de tiempo en consola** (`main.py`): `_construir_dataframe_base()` imprime la hora (`HH:MM:SS`) al iniciar la lectura de los archivos seleccionados y el tiempo transcurrido (`time.perf_counter()`) al terminar de construir el DataFrame combinado. Cada `opcion_generar_archivo_N()` imprime la hora justo antes de `"Aplicando reglas de negocio..."` — el momento exacto en que empieza el filtrado — y el mensaje final `"[OK] Archivo N generado."` ahora incluye el tiempo total transcurrido (reglas + escritura). Así el usuario ve en pantalla, sin abrir el log, cuánto está tardando cada corrida mientras procesa consolidados grandes.
+**Indicador de tiempo en consola** (`main.py`; sección 6e para el flujo actual por bloques): `_generar_archivo()` imprime la hora (`HH:MM:SS`) al iniciar, al empezar cada archivo plano y cada 10 bloques (filas procesadas), y el mensaje final `"[OK] Archivo N generado en Xs."` incluye el tiempo total transcurrido (lectura + reglas + escritura). Así el usuario ve en pantalla, sin abrir el log, cuánto está tardando cada corrida mientras procesa consolidados grandes.
 
 **Dos optimizaciones adicionales en `src/exportador.py`** (más allá de las de la sección 6b), motivadas por el escenario real de consolidar hasta 3-4 archivos planos de ~900 mil a 1 millón de filas cada uno (2-4 millones de filas combinadas por corrida):
 
 1. `_anchos_columnas` pasó de recorrer el DataFrame completo a una muestra de 2000 filas (ver sección 6).
-2. El bucle de escritura de `_escribir_hoja_dataframe` pasó de recorrer las 55 columnas de cada fila a solo las columnas en `indices_formato` (normalmente `MONTO-1` + las columnas `"fecha"`, ver sección 6).
+2. El bucle de escritura (hoy `_escribir_filas`) pasó de recorrer las 55 columnas de cada fila a solo las columnas en `indices_formato` (normalmente `MONTO-1` + las columnas `"fecha"`, ver sección 6).
 
 **Benchmark** (3 archivos sintéticos de 1,000,000 de filas cada uno, 3,000,000 combinadas, distribución pareja entre categorías — máquina de esta sesión):
 
@@ -365,6 +382,32 @@ La mejora real medida con datos de producción (**1.62x**) es menor que la del b
 
 `openpyxl` dejó de ser una dependencia del proyecto — solo se usa `XlsxWriter` para escritura de Excel (ver sección 7).
 
+## 6e. Procesamiento por bloques (corrección del `MemoryError` en producción)
+
+**Síntoma**: en producción, al consolidar 3 archivos (~1.13M, 1.32M y ~1.2M líneas), la opción 4 (Archivo 3) fallaba con `numpy._core._exceptions._ArrayMemoryError: Unable to allocate 1.01 GiB for an array with shape (55, 2454404) and data type object` (en `pd.concat`), y el archivo del tercer día se omitía con `Unable to allocate 9.36 MiB ...`.
+
+**Causa**: no era el tamaño en disco (~700 MB por archivo) sino la representación en memoria. Cada línea de 552 caracteres se convertía en 55 objetos `str` de Python (~50-70 bytes de sobrecarga cada uno) → ~3.3 KB por fila, ~4-5 GB por archivo, más la lista de líneas (~0.8 GB), más las copias de `pd.concat`, `df.copy()` y las máscaras de filtrado. Con 3 archivos el universo completo superaba los 16 GB del equipo de producción.
+
+**Solución**: ninguna etapa vuelve a tener el universo completo. Como todas las reglas son por fila (filtros) o aditivas (las sumas del VALOR CINTA), procesar por bloques da resultados idénticos:
+
+1. `lector.leer_bloques(ruta, campos=None)` lee `BLOQUE_LINEAS` (100,000, en `config.py`) líneas no vacías por vez y las parsea con el mismo slicing vectorizado de `construir_dataframe`. `campos` permite parsear solo un subconjunto de `LAYOUT`.
+2. `main._bloques_por_dia()` produce `(dia, DataFrame)` por bloque; `reglas.py` los consume una sola vez.
+3. **Archivo 3**: parsea solo `CAMPOS_VALOR_CINTA` (7 campos), acumula las sumas crudas por día (`_sumas_valor_cinta`, en centavos, exactas) y aplica la fórmula al final (`_valor_cinta`). Memoria constante, sin archivos temporales.
+4. **Archivos 1 y 2**: cada bloque se filtra (mismas máscaras que antes) y las filas que pasan se vuelcan a archivos temporales (`lector.volcar_bloque`: un `pickle` por bloque, en modo append) dentro de una carpeta temporal del sistema creada por `main._generar_archivo` con `tempfile.TemporaryDirectory`; se borra sola, incluso si falla. No se usa `salidas/` porque el proyecto vive bajo OneDrive y sincronizaría varios GB. Las hojas se devuelven como `(total_filas, generador_de_bloques)` que `exportador.py` escribe bloque a bloque (secciones 6 y 6c).
+5. El orden por `COD-TIPO-TRANS` de "TIPO 01" se conserva sin ordenar en memoria (ver sección 3).
+
+**Verificación realizada**: se comparó celda a celda la salida de los 3 archivos contra la implementación anterior (código del commit `5ddb16f`) sobre datos de muestra con mezcla de `TIPO-REGISTRO` (01/12/15/20/21/50), mensajes 0210/0420, códigos 10/14/15, indicador N/I, `CODIGO-RESP` no numérico y líneas vacías, con 2 días, con bloques de 7,001 líneas (para forzar cruces de límite de bloque) y con `LIMITE_FILAS_HOJA` reducido a 12,000 (para forzar la partición "(1)", "(2)", ...): idénticos en filas, valores y orden (`Hoja1`/`Detalle Dinamicas` con tolerancia 0.005 por el cambio de orden de suma de decimales; en la práctica idénticos). También se verificó una hoja vacía (día sin coincidencias) y que la carpeta temporal queda limpia.
+
+**Medición a escala real** (3 copias de un archivo de producción de 692 MB / 1,249,995 líneas = 3.75M líneas, equipo de desarrollo; pico de RAM medido con `PeakWorkingSetSize` de Windows):
+
+| Opción | Tiempo | Pico de RAM | Salida |
+|---|---|---|---|
+| 4 — Archivo 3 | 15s | 0.42 GiB | `Hoja1` + 3 hojas de detalle |
+| 2 — Archivo 1 | 421s | 0.87 GiB | ~3.4M filas en "TIPO 01 DD" (hojas particionadas) |
+| 3 — Archivo 2 | 1,196s | 1.19 GiB | 3.59M filas en "RECH EP DD" (cada día en 2 hojas) |
+
+La implementación anterior necesitaba >12 GB para esta misma entrada y fallaba. El tiempo de los Archivos 1 y 2 lo domina la escritura del Excel (XlsxWriter, sección 6d), que no cambió; el volcado a disco agrega un costo menor frente a esa escritura.
+
 ## 7. Dependencias externas
 
 | Paquete | Usado en | Propósito |
@@ -379,9 +422,9 @@ Resto: módulos estándar (`pathlib`, `datetime`, `re`, `typing`, `functools`, `
 
 - **Sin caché entre opciones** y **Archivo 3 independiente de 1/2**: ver sección 1.
 - **`RED-LOGICA` solo se filtra en Archivo 1**, no en Archivo 2 ni en los pivots de Archivo 3 — asimetría real del negocio (está en el propio nombre del reporte: "SOPORTES REDEBAN VISA" vs "RECH EP DEPO"), no un olvido.
-- **`kind="stable"`** en el único `sort_values` del proyecto (Archivo 1, hoja TIPO 01): preserva el orden relativo original de filas con el mismo `COD-TIPO-TRANS`.
+- **Orden estable por `COD-TIPO-TRANS`** en Archivo 1, hoja TIPO 01 (antes un `sort_values(kind="stable")`): preserva el orden relativo original de filas con el mismo código; ahora se logra volcando por (día, código) y leyendo en orden de código, para no tener el día completo en memoria.
 - **Todo se guarda como string en `src/lector.py`**; las conversiones de tipo (solo `MONTO-1`, no hay conversión de fechas en ningún punto) se repiten casi idénticas en las tres funciones públicas de `src/reglas.py` en vez de centralizarse — redundancia menor, no afecta el comportamiento.
-- **`_segregar_por_dia` itera los días de `df_base`, no de la hoja ya filtrada** — para que un día sin resultados de negocio aún produzca una hoja vacía con advertencia, en vez de desaparecer sin explicación.
+- **`_generar_filtrado` registra los días de los bloques leídos, no los de las filas que pasaron el filtro** — para que un día sin resultados de negocio aún produzca una hoja vacía con advertencia, en vez de desaparecer sin explicación.
 - **Formato de moneda por heurística de nombre de columna**: cualquier columna futura que contenga `"monto"`/`"valor"` en su nombre (minúsculas) hereda el formato automáticamente, sin tocar `src/exportador.py`. Las columnas `"fecha"` ya no reciben formato (ver sección 6) porque siguen siendo texto sin convertir.
 - **`_layout_valor_cinta` deja celdas en blanco a propósito** para valores que en el Excel original requerían digitación manual externa — el programa no intenta inventarlos ni calcularlos porque están fuera del alcance de las fórmulas `GETPIVOTDATA` reconstruidas.
 - Los archivos `ejemplo_datos.xlsx`, `ejemplo estructura.xlsx` y `ESTRUC CINTA POS DEPOS FINAL V3.xlsx` en la raíz **no se abren por código** — son insumos de referencia humana que se usaron para escribir el LAYOUT y las máscaras booleanas de VALOR CINTA, no se leen en tiempo de ejecución.
@@ -392,7 +435,7 @@ Resto: módulos estándar (`pathlib`, `datetime`, `re`, `typing`, `functools`, `
 |---|---|
 | `main.py` | Menú interactivo, orquestación, estado de sesión |
 | `src/config.py` | LAYOUT (55 campos), rutas de carpetas y de archivos de salida |
-| `src/lector.py` | Lectura del archivo plano y construcción del DataFrame crudo (todo string) |
+| `src/lector.py` | Lectura del archivo plano por bloques, DataFrames crudos (todo string) y volcado temporal a disco |
 | `src/validador.py` | Selección de archivo(s) plano(s), extracción/confirmación del día |
 | `src/reglas.py` | Reglas de negocio de los 3 archivos de salida |
 | `src/exportador.py` | Escritura y formato de los archivos Excel de salida |

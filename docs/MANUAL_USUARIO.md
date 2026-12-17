@@ -6,9 +6,10 @@ Toma el archivo plano diario que llega del banco/REDEBAN con las transacciones d
 
 ## Requisitos previos
 
-- El equipo debe tener **Python instalado**, con las librerías `pandas` y `openpyxl` (esto lo prepara una sola vez el área de sistemas/soporte técnico, no es algo que deba hacer el usuario en cada uso).
+- El equipo debe tener **Python instalado**, con las librerías `pandas` y `xlsxwriter` (esto lo prepara una sola vez el área de sistemas/soporte técnico, no es algo que deba hacer el usuario en cada uso).
 - Debe tener **Microsoft Excel** (u otro programa compatible) instalado para poder abrir los 3 reportes generados.
 - Debe conservarse la carpeta completa del proyecto en el equipo (con todos sus archivos).
+- Los archivos planos se procesan por partes, así que el programa usa poca memoria aunque se consoliden 3 o 4 días. Para los Archivos 1 y 2 usa temporalmente espacio en el disco del equipo (carpeta temporal de Windows, se borra sola al terminar): conviene tener libres varios GB (aprox. el tamaño de los archivos planos seleccionados).
 
 ## Cómo se ejecuta
 
@@ -70,7 +71,7 @@ Los 3 Excel se guardan siempre en la carpeta **`salidas`** (dentro de la carpeta
 
 ### Archivo 1 — `SOPORTES REDEBAN VISA DDMMAAAA.xlsx` (opción 2)
 
-- **Hoja "TIPO 50"**: transacciones de la red VISA/VISN — hoja combinada con todos los días seleccionados juntos.
+- **Hoja "TIPO 50"**: transacciones de la red VISA/VISN (registros tipo 50, y los tipo 51 autorizados y patrocinados por el banco, FIID 0013) — hoja combinada con todos los días seleccionados juntos.
 - **Hoja(s) "TIPO 01 \<día\>"** (una por cada día procesado): transacciones de compra/reverso VISA/VISN válidas para soporte. Las transacciones que son **reversos** quedan con su valor en **negativo**, para que al sumar la hoja el reverso se reste automáticamente del total.
 
 ### Archivo 2 — `RECH EP DEPO DDMMAAAA.xlsx` (opción 3)
@@ -98,13 +99,14 @@ El programa **nunca se cierra solo** por un error — siempre vuelve al menú. T
 | `Opción no válida.` | Se escribió algo fuera de 1-5 | Escribir un número del 1 al 5 |
 | `Primero selecciona uno o varios archivos (opción 1).` | Se intentó generar un reporte sin haber usado antes la opción 1 | Usar primero la opción 1 |
 | `No se seleccionó ningún archivo.` | Se canceló el diálogo de selección | Repetir la opción 1 y elegir uno o más archivos |
-| `El archivo <nombre> no tiene líneas para procesar. Se omite.` | El archivo plano está vacío o dañado | Confirmar que es el archivo correcto y que no esté vacío |
-| `No se pudo construir la tabla para <archivo>. Se omite.` | Error al interpretar las líneas de ese archivo | Verificar el formato del archivo; contactar soporte si persiste |
+| `[!] Error de datos o configuración: Los archivos seleccionados no tienen líneas para procesar.` | Los archivos planos están vacíos o dañados | Confirmar que son los archivos correctos y que no estén vacíos |
+| Un error `[!]` a mitad de la lectura de un archivo | El archivo no se pudo leer completo (por ejemplo, se movió o el disco se llenó) | La generación se cancela completa (no se entrega un reporte con datos parciales). Revisar el mensaje, liberar espacio o corregir la selección, y repetir |
+| `[hora] N filas procesadas...` | No es un error: es el avance de la lectura de archivos grandes | Esperar; el programa sigue trabajando |
 | `Ningún archivo pudo procesarse.` | Todos los archivos seleccionados fallaron | Revisar los mensajes previos y corregir la selección |
 | `'<Hoja>' en <archivo>.xlsx quedó sin filas — revisa el filtro aplicado.` | El reporte se generó bien, pero esa hoja/día no tuvo transacciones que cumplieran la condición | **No es un error crítico** — el Excel se genera igual, solo esa hoja queda sin filas. Confirma que no hubo transacciones de ese tipo ese día; si se esperaban, revisar que se seleccionó el archivo correcto |
 | Pregunta por el día de un archivo | El nombre del archivo no sigue el patrón esperado | Escribir el día (1-2 dígitos) cuando se pida |
 
-Cuando todo sale bien, se ve `[OK] Generado: <ruta del archivo>` y luego `[OK] Archivo 1/2/3 generado.`.
+Cuando todo sale bien, se ve `[OK] Generado: <ruta del archivo>` y luego `[OK] Archivo 1/2/3 generado en <segundos>s.`.
 
 Cada ejecución queda registrada en un archivo de log diario (`logs/ejecucion_YYYYMMDD.log`) — normalmente no hace falta abrirlo, pero es útil para soporte técnico si hay que reportar un problema.
 
